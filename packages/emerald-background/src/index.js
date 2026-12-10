@@ -1,8 +1,6 @@
 import * as THREE from "three";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
-// import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { RenderPass } from "three/examples/jsm/postprocessing/RenderPass.js";
-// import Stats from "three/examples/jsm/libs/stats.module.js";
 import {
   MeshBVH,
   MeshBVHUniformStruct,
@@ -15,354 +13,198 @@ import { UnrealBloomPass } from "three/examples/jsm/postprocessing/UnrealBloomPa
 import { EffectComposer } from "three/examples/jsm/postprocessing/EffectComposer.js";
 import { OutputPass } from "three/examples/jsm/postprocessing/OutputPass.js";
 
-let container, stats, bokehPass, composer;
-let camera, scene, renderer, controls;
-let clock = new THREE.Clock();
-let frontMostCrystal = null;
+import { createFrameCadence } from "./frame-cadence.js";
 
-let bloomPass = null;
-const crystals = [];
-const prefersReducedMotion = window.matchMedia(
-  "(prefers-reduced-motion: reduce)",
-).matches;
-const isSmallScreen = window.matchMedia("(max-width: 768px)").matches;
-const isLowPowerDevice =
-  prefersReducedMotion ||
-  isSmallScreen ||
-  (navigator.hardwareConcurrency ?? 8) <= 4;
-const targetFps = prefersReducedMotion ? 12 : isLowPowerDevice ? 24 : 30;
-const frameInterval = 1 / targetFps;
-const maxPixelRatio = isLowPowerDevice ? 1 : 1.5;
-const crystalsPerLayer = isLowPowerDevice ? 5 : 8;
-const bounceCount = isLowPowerDevice ? 2 : 3;
-const useBokeh = !prefersReducedMotion && !isSmallScreen;
-let frameAccumulator = 0;
-let isVisible = true;
-let isInViewport = true;
+const qualityTiers = [
+  { fps: 30, perLayer: 8, bounces: 3, ratio: 1.25, pixels: 2_500_000 },
+  { fps: 24, perLayer: 6, bounces: 2, ratio: 0.9, pixels: 1_500_000 },
+  { fps: 24, perLayer: 5, bounces: 2, ratio: 0.7, pixels: 900_000 },
+];
+const initialized = new WeakSet();
 
-let backgroundOptions = {
-  containerSelector: ".emerald-bg",
-  modelUrl: "/dflat.glb",
-  copyrightYearSelector: "#copyright-year",
-};
-
-export function initEmeraldBackground(options = {}) {
-  backgroundOptions = { ...backgroundOptions, ...options };
-
-  const copyrightYear = document.querySelector(
-    backgroundOptions.copyrightYearSelector,
-  );
+export function initEmeraldBackground({
+  containerSelector = ".emerald-bg",
+  modelUrl = "/dflat.glb",
+  copyrightYearSelector = "#copyright-year",
+} = {}) {
+  const copyrightYear = document.querySelector(copyrightYearSelector);
   if (copyrightYear) {
     copyrightYear.textContent = new Date().getFullYear().toString();
   }
 
-  // Avoid animated WebGL beneath glass panels on mobile GPU compositors.
-  if (
-    window.matchMedia("(max-width: 768px), (hover: none) and (pointer: coarse)")
-      .matches
-  ) {
-    return;
-  }
+  const container = document.querySelector(containerSelector);
+  if (!container || initialized.has(container)) return;
+  initialized.add(container);
 
-  init();
+  const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+  if (reducedMotion.matches) return;
+  startScene(container, modelUrl, reducedMotion);
 }
 
-function viewportWidth() {
-  return container?.clientWidth || window.innerWidth;
-}
+function startScene(container, modelUrl, reducedMotion) {
+  const mobile = window.matchMedia(
+    "(max-width: 768px), (hover: none) and (pointer: coarse)",
+  ).matches;
+  let tier = mobile ? 2 : 0;
+  const quality = () => qualityTiers[tier];
+  const listeners = new AbortController();
+  const { signal } = listeners;
+  const crystals = [];
+  let renderer, composer, bloomPass, bokehPass, outputPass, observer;
+  let textureCube, geometry, bvh;
+  let ready = false;
+  let inViewport = true;
+  let running = false;
+  let cadence;
+  let lastFrame;
+  let animationFrame;
 
-function viewportHeight() {
-  return container?.clientHeight || window.innerHeight;
-}
-
-function renderPixelRatio() {
-  return Math.min(window.devicePixelRatio || 1, maxPixelRatio);
-}
-
-function renderResolution() {
-  const ratio = renderPixelRatio();
-  return {
-    width: Math.max(1, Math.floor(viewportWidth() * ratio)),
-    height: Math.max(1, Math.floor(viewportHeight() * ratio)),
-  };
-}
-
-function shouldAnimate() {
-  return isVisible && isInViewport;
-}
-
-function updateAnimationLoop() {
-  renderer.setAnimationLoop(shouldAnimate() ? animate : null);
-  if (shouldAnimate()) {
-    frameAccumulator = 0;
-    clock.start();
-    render();
-  }
-}
-
-function updateMaterialResolutions() {
-  const resolution = renderResolution();
-  crystals.forEach((crystal) => {
-    crystal.mesh.material.uniforms.resolution.value.set(
-      resolution.width,
-      resolution.height,
-    );
-  });
-}
-
-function getFrustumWorldSize(camera, depth = 1000) {
-  const fov = camera.fov * (Math.PI / 180); // convert to radians
-  const height = Math.tan(fov / 2) * depth;
-  const width = height * camera.aspect;
-  return { width, height, depth };
-}
-
-function init() {
-  container = document.querySelector(backgroundOptions.containerSelector);
-  if (!container) {
-    return;
-  }
-  camera = new THREE.PerspectiveCamera(
-    70,
-    viewportWidth() / viewportHeight(),
-    1,
-    3000,
-  );
-  camera.position.y = 0;
+  const camera = new THREE.PerspectiveCamera(70, 1, 1, 3000);
   camera.position.z = 450;
-  scene = new THREE.Scene();
+  const scene = new THREE.Scene();
   scene.add(camera);
-  renderer = new THREE.WebGLRenderer({
-    antialias: false,
-    powerPreference: "low-power",
-  });
-  renderer.setPixelRatio(renderPixelRatio());
-  renderer.setSize(viewportWidth(), viewportHeight());
-  renderer.autoClear = false;
-  renderer.toneMapping = THREE.ACESFilmicToneMapping;
 
-  container.appendChild(renderer.domElement);
-  const renderScene = new RenderPass(scene, camera);
-
-  bloomPass = new UnrealBloomPass(
-    new THREE.Vector2(viewportWidth(), viewportHeight()),
-    isLowPowerDevice ? 0.45 : 0.8,
-    0.8,
-    0.65,
-  );
-  bokehPass = new BokehPass(scene, camera, {
-    focus: 30,
-    aperture: 0.00001,
-    maxblur: 0.01,
-  });
-
-  const outputPass = new OutputPass();
-  const parameters = {
-    minFilter: THREE.LinearFilter,
-    magFilter: THREE.LinearFilter,
-    format: THREE.RGBAFormat,
-    type: THREE.FloatType,
-  };
-
-  const renderTarget = new THREE.WebGLRenderTarget(
-    viewportWidth(),
-    viewportHeight(),
-    parameters,
-  );
-  composer = new EffectComposer(renderer, renderTarget);
-  composer.setPixelRatio(renderPixelRatio());
-  composer.addPass(renderScene);
-  if (useBokeh) {
-    composer.addPass(bokehPass);
-  }
-  composer.addPass(bloomPass);
-  composer.addPass(outputPass);
-
-  // controls = new OrbitControls(camera, renderer.domElement);
-
-  function randomRot() {
-    return Math.random() * Math.PI * 2;
+  function fallback() {
+    if (signal.aborted) return;
+    listeners.abort();
+    observer?.disconnect();
+    cancelAnimationFrame(animationFrame);
+    renderer?.domElement.remove();
+    for (const { mesh } of crystals) mesh.material.dispose();
+    geometry?.dispose();
+    bvh?.dispose();
+    textureCube?.dispose();
+    scene.background?.dispose();
+    bokehPass?.dispose();
+    bloomPass?.dispose();
+    outputPass?.dispose();
+    composer?.dispose();
+    renderer?.dispose();
+    renderer?.forceContextLoss();
   }
 
-  function showBgGradient(colorSides, colorMiddle, w, h, intensity) {
-    // Create a canvas element
-    const canvas = document.createElement("canvas");
-    canvas.width = w;
-    canvas.height = h;
-    const ctx = canvas.getContext("2d");
+  function resetTiming() {
+    cadence = createFrameCadence(quality().fps);
+    lastFrame = undefined;
+  }
 
-    // Parse hex color to RGB
-    function hexToRgb(hex) {
-      const r = parseInt(hex.slice(1, 3), 16);
-      const g = parseInt(hex.slice(3, 5), 16);
-      const b = parseInt(hex.slice(5, 7), 16);
-      return { r, g, b };
+  function resize() {
+    const width = Math.max(1, container.clientWidth || window.innerWidth);
+    const height = Math.max(1, container.clientHeight || window.innerHeight);
+    const ratio = Math.min(
+      window.devicePixelRatio || 1,
+      quality().ratio,
+      Math.sqrt(quality().pixels / (width * height)),
+    );
+    const pixelWidth = Math.max(1, Math.floor(width * ratio));
+    const pixelHeight = Math.max(1, Math.floor(height * ratio));
+
+    camera.aspect = width / height;
+    camera.updateProjectionMatrix();
+    renderer.setSize(pixelWidth, pixelHeight, false);
+    composer.setSize(pixelWidth, pixelHeight);
+    for (const { mesh } of crystals) {
+      mesh.material.uniforms.resolution.value.set(pixelWidth, pixelHeight);
+    }
+    resetTiming();
+  }
+
+  function updateLoop() {
+    const shouldRun = ready && inViewport && document.visibilityState === "visible";
+    if (running === shouldRun) return;
+    running = shouldRun;
+    resetTiming();
+    if (running) {
+      animationFrame = requestAnimationFrame(animate);
+    } else {
+      cancelAnimationFrame(animationFrame);
+    }
+  }
+
+  function animate(time) {
+    if (!running || signal.aborted) return;
+    animationFrame = requestAnimationFrame(animate);
+    if (!cadence.shouldRender(time)) return;
+
+    const frameScale = Math.min(time - (lastFrame ?? time), 100) * 0.06;
+    lastFrame = time;
+    for (const { mesh, rotationSpeed } of crystals) {
+      mesh.rotation.x += rotationSpeed.x * frameScale;
+      mesh.rotation.y += rotationSpeed.y * frameScale;
+      mesh.rotation.z += rotationSpeed.z * frameScale;
+      if (mesh.visible) {
+        mesh.updateMatrixWorld();
+        mesh.material.uniforms.modelMatrixInverse.value.copy(mesh.matrixWorld).invert();
+      }
     }
 
-    // Convert RGB to hex
-    function rgbToHex(r, g, b) {
-      return `#${[r, g, b].map((x) => x.toString(16).padStart(2, "0")).join("")}`;
-    }
-
-    // Convert RGB to HSV
-    function rgbToHsv(r, g, b) {
-      (r /= 255), (g /= 255), (b /= 255);
-      const max = Math.max(r, g, b),
-        min = Math.min(r, g, b);
-      let h,
-        s,
-        v = max;
-      const d = max - min;
-      s = max === 0 ? 0 : d / max;
-
-      if (max === min) {
-        h = 0; // achromatic
-      } else {
-        switch (max) {
-          case r:
-            h = (g - b) / d + (g < b ? 6 : 0);
-            break;
-          case g:
-            h = (b - r) / d + 2;
-            break;
-          case b:
-            h = (r - g) / d + 4;
-            break;
+    try {
+      composer.render();
+      renderer.domElement.hidden = false;
+      if (cadence.isTooSlow(performance.now())) {
+        if (tier === qualityTiers.length - 1) {
+          fallback();
+          return;
         }
-        h /= 6;
+
+        tier++;
+        if (bokehPass) {
+          composer.removePass(bokehPass);
+          bokehPass.dispose();
+          bokehPass = undefined;
+        }
+        if (tier === 2 && bloomPass) {
+          composer.removePass(bloomPass);
+          bloomPass.dispose();
+          bloomPass = undefined;
+        }
+        for (const { mesh, index } of crystals) {
+          mesh.visible = index < quality().perLayer;
+          mesh.material.uniforms.bounces.value = quality().bounces;
+        }
+        resize();
       }
-      return { h, s, v };
+    } catch {
+      fallback();
     }
-
-    // Convert HSV to RGB
-    function hsvToRgb(h, s, v) {
-      let r, g, b;
-      const i = Math.floor(h * 6);
-      const f = h * 6 - i;
-      const p = v * (1 - s);
-      const q = v * (1 - f * s);
-      const t = v * (1 - (1 - f) * s);
-
-      switch (i % 6) {
-        case 0:
-          (r = v), (g = t), (b = p);
-          break;
-        case 1:
-          (r = q), (g = v), (b = p);
-          break;
-        case 2:
-          (r = p), (g = v), (b = t);
-          break;
-        case 3:
-          (r = p), (g = q), (b = v);
-          break;
-        case 4:
-          (r = t), (g = p), (b = v);
-          break;
-        case 5:
-          (r = v), (g = p), (b = q);
-          break;
-      }
-
-      return {
-        r: Math.round(r * 255),
-        g: Math.round(g * 255),
-        b: Math.round(b * 255),
-      };
-    }
-
-    // Lighten color in HSV space (increases Value while preserving Hue and Saturation)
-    function lightenHsv(rgb, factor) {
-      const hsv = rgbToHsv(rgb.r, rgb.g, rgb.b);
-      // Increase value (brightness) while keeping hue and saturation
-      hsv.v = Math.min(1, hsv.v + (1 - hsv.v) * factor);
-      return hsvToRgb(hsv.h, hsv.s, hsv.v);
-    }
-
-    // Convert middle color to RGB
-    const middleRgb = hexToRgb(colorMiddle);
-
-    for (let y = 0; y < h; y++) {
-      // Calculate lightness factor (0 at top, 1 at bottom)
-      const lightnessFactor = (y / h) * intensity;
-
-      // Lighten the middle color in HSV space
-      const lightenedRgb = lightenHsv(middleRgb, lightnessFactor);
-      const currentMiddleColor = rgbToHex(
-        lightenedRgb.r,
-        lightenedRgb.g,
-        lightenedRgb.b,
-      );
-
-      // Create gradient for this scanline
-      const gradient = ctx.createLinearGradient(0, y, w, y);
-      gradient.addColorStop(0, colorSides);
-      gradient.addColorStop(0.5, currentMiddleColor);
-      gradient.addColorStop(1, colorSides);
-
-      // Draw this scanline
-      ctx.fillStyle = gradient;
-      ctx.fillRect(0, y, w, 1);
-    }
-
-    return canvas;
   }
 
-  const colors = [];
-  for (let i = 0; i < 6; i++) {
-    const color = showBgGradient("#122804", "#404040", 512, 512, 1 / (i + 1));
-    colors.push(color);
-  }
-  const bgColor = showBgGradient("#080215", "#09011b", 512, 512, 0.025);
-  const textureCube = new THREE.CubeTexture(colors);
-  textureCube.needsUpdate = true;
-  scene.background = new THREE.CanvasTexture(bgColor);
-  scene.background.needsUpdate = true;
-  const loader = new GLTFLoader();
-  loader.load(backgroundOptions.modelUrl, function (gltf) {
-    let diamond = null;
-    gltf.scene.traverse(function (child) {
-      if (child.name == "Diamond_1_0") {
-        diamond = child;
-      }
-    });
-    if (!diamond) {
+  function loadModel(gltf) {
+    const diamond = gltf.scene.getObjectByName("Diamond_1_0");
+    if (signal.aborted) return;
+    if (!diamond?.geometry) {
+      fallback();
       return;
     }
 
-    const diamondGeometry = diamond.geometry;
-    const boundsTree = new MeshBVH(diamondGeometry.toNonIndexed(), {
-      lazyGeneration: false,
-      strategy: SAH,
-    });
-    const collider = new THREE.Mesh(diamondGeometry);
-    collider.visible = false;
-    collider.boundsTree = boundsTree;
+    geometry = diamond.geometry;
+    const bvhGeometry = geometry.index ? geometry.toNonIndexed() : geometry;
+    bvh = new MeshBVHUniformStruct();
+    bvh.updateFrom(new MeshBVH(bvhGeometry, { strategy: SAH }));
 
-    const rotSpeed = () => {
-      return Math.random() * 0.005 - 0.0025;
-    };
+    const randomRotation = () => Math.random() * Math.PI * 2;
+    const rotationSpeed = () => Math.random() * 0.005 - 0.0025;
     const colors = [new THREE.Color(1, 1, 1), new THREE.Color(1, 1, 3)];
-    for (let layer = 0; layer < 3; layer++) {
-      for (let i = 0; i < crystalsPerLayer; i++) {
-        const color = colors[Math.round(Math.random() * (colors.length - 1))];
-        const ior = 2.4;
-        const resolution = renderResolution();
+    const depth = 400;
+    const height = Math.tan(camera.fov * Math.PI / 360) * depth;
+    const width = height * camera.aspect;
 
+    for (let layer = 0; layer < 3; layer++) {
+      for (let index = 0; index < quality().perLayer; index++) {
+        const color = colors[Math.floor(Math.random() * colors.length)];
+        const ior = 2.4;
         const material = new THREE.ShaderMaterial({
           uniforms: {
             envMap: { value: textureCube },
-            bvh: { value: new MeshBVHUniformStruct() },
-            bounces: { value: bounceCount },
+            bvh: { value: bvh },
+            bounces: { value: quality().bounces },
             color: { value: color },
             ior: { value: ior },
-            correctMips: { value: true },
             projectionMatrixInv: { value: camera.projectionMatrixInverse },
             viewMatrixInv: { value: camera.matrixWorld },
-            chromaticAberration: { value: false },
-            aberrationStrength: { value: 0.01 },
+            modelMatrixInverse: { value: new THREE.Matrix4() },
             resolution: {
-              value: new THREE.Vector2(resolution.width, resolution.height),
+              value: new THREE.Vector2(),
             },
           },
           vertexShader: /*glsl*/ `
@@ -387,19 +229,15 @@ function init() {
             uniform BVH bvh;
             uniform float ior;
             uniform vec3 color;
-            uniform bool correctMips;
-            uniform bool chromaticAberration;
+            uniform mat4 modelMatrixInverse;
             uniform mat4 projectionMatrixInv;
             uniform mat4 viewMatrixInv;
             uniform mat4 modelMatrix;
             uniform vec2 resolution;
-            uniform bool chromaticAbberation;
-            uniform float aberrationStrength;
-            vec3 totalInternalReflection(vec3 ro, vec3 rd, vec3 normal, float ior, mat4 modelMatrixInverse) {
-                vec3 rayOrigin = ro;
+            vec3 totalInternalReflection(vec3 rd, vec3 normal, float ior) {
                 vec3 rayDirection = rd;
                 rayDirection = refract(rayDirection, normal, 1.0 / ior);
-                rayOrigin = vWorldPosition + rayDirection * 0.001;
+                vec3 rayOrigin = vWorldPosition + rayDirection * 0.001;
                 rayOrigin = (modelMatrixInverse * vec4(rayOrigin, 1.0)).xyz;
                 rayDirection = normalize((modelMatrixInverse * vec4(rayDirection, 0.0)).xyz);
                 for(float i = 0.0; i < bounces; i++) {
@@ -423,129 +261,237 @@ function init() {
                 return rayDirection;
             }
             void main() {
-                mat4 modelMatrixInverse = inverse(modelMatrix);
                 vec2 uv = gl_FragCoord.xy / resolution;
                 vec3 directionCamPerfect = (projectionMatrixInv * vec4(uv * 2.0 - 1.0, 0.0, 1.0)).xyz;
                 directionCamPerfect = (viewMatrixInv * vec4(directionCamPerfect, 0.0)).xyz;
                 directionCamPerfect = normalize(directionCamPerfect);
-                vec3 normal = vNormal;
-                vec3 rayOrigin = cameraPosition;
                 vec3 rayDirection = normalize(vWorldPosition - cameraPosition);
-                vec3 finalColor;
-                if (chromaticAberration) {
-                vec3 rayDirectionR = totalInternalReflection(rayOrigin, rayDirection, normal, max(ior * (1.0 - aberrationStrength), 1.0), modelMatrixInverse);
-                vec3 rayDirectionG = totalInternalReflection(rayOrigin, rayDirection, normal, max(ior, 1.0), modelMatrixInverse);
-                vec3 rayDirectionB = totalInternalReflection(rayOrigin, rayDirection, normal, max(ior * (1.0 + aberrationStrength), 1.0), modelMatrixInverse);
-                float finalColorR = textureGrad(envMap, rayDirectionR, dFdx(correctMips ? directionCamPerfect: rayDirection), dFdy(correctMips ? directionCamPerfect: rayDirection)).r;
-                float finalColorG = textureGrad(envMap, rayDirectionG, dFdx(correctMips ? directionCamPerfect: rayDirection), dFdy(correctMips ? directionCamPerfect: rayDirection)).g;
-                float finalColorB = textureGrad(envMap, rayDirectionB, dFdx(correctMips ? directionCamPerfect: rayDirection), dFdy(correctMips ? directionCamPerfect: rayDirection)).b;
-                finalColor = vec3(finalColorR, finalColorG, finalColorB) * color;
-                } else {
-                    rayDirection = totalInternalReflection(rayOrigin, rayDirection, normal, max(ior, 1.0), modelMatrixInverse);
-                    finalColor = textureGrad(envMap, rayDirection, dFdx(correctMips ? directionCamPerfect: rayDirection), dFdy(correctMips ? directionCamPerfect: rayDirection)).rgb;
-                    finalColor *= color;
-                }
-                gl_FragColor = vec4(vec3(finalColor), 1.0);
+                rayDirection = totalInternalReflection(rayDirection, vNormal, ior);
+                vec3 finalColor = textureGrad(envMap, rayDirection, dFdx(directionCamPerfect), dFdy(directionCamPerfect)).rgb * color;
+                gl_FragColor = vec4(finalColor, 1.0);
             }
             `,
         });
 
-        const mesh = new THREE.Mesh(diamondGeometry, material);
-        mesh.material.uniforms.bvh.value.updateFrom(collider.boundsTree);
 
-        const camDist = 400; // place diamonds in front of camera at approx this depth
-        const frustum = getFrustumWorldSize(camera, camDist);
-
-        mesh.position.x = (Math.random() - 0.5) * frustum.width * 1.5;
-        mesh.position.y = (Math.random() - 0.5) * frustum.height * 1.5;
-        mesh.position.z = -camDist / 2 + layer * 0.5 * camDist; // spread them out along Z axis in front of camera
-
-        mesh.rotation.x = randomRot();
-        mesh.rotation.y = randomRot();
-        mesh.rotation.z = randomRot();
+        const mesh = new THREE.Mesh(geometry, material);
+        mesh.position.set(
+          (Math.random() - 0.5) * width * 1.5,
+          (Math.random() - 0.5) * height * 1.5,
+          (layer - 1) * depth / 2,
+        );
+        mesh.rotation.set(randomRotation(), randomRotation(), randomRotation());
         mesh.scale.multiplyScalar(10 + Math.random() * 20);
-
-        if (frontMostCrystal == null && layer == 2) {
-          frontMostCrystal = mesh;
-        }
-
         crystals.push({
-          rotationSpeed: {
-            x: rotSpeed(),
-            y: rotSpeed(),
-            z: rotSpeed(),
-          },
+          index,
           mesh,
+          rotationSpeed: { x: rotationSpeed(), y: rotationSpeed(), z: rotationSpeed() },
         });
         scene.add(mesh);
+        if (bokehPass && layer === 2 && index === 0) {
+          bokehPass.uniforms.focus.value = mesh.position.distanceTo(camera.position);
+        }
       }
     }
-  });
-
-  // stats = new Stats();
-  // container.appendChild(stats.dom);
-  // container.style.touchAction = "none";
-  window.addEventListener("resize", onWindowResize);
-  document.addEventListener("visibilitychange", () => {
-    isVisible = document.visibilityState === "visible";
-    updateAnimationLoop();
-  });
-  if ("IntersectionObserver" in window) {
-    new IntersectionObserver(
-      ([entry]) => {
-        isInViewport = entry?.isIntersecting ?? true;
-        updateAnimationLoop();
-      },
-      { threshold: 0 },
-    ).observe(container);
+    resize();
+    ready = true;
+    updateLoop();
   }
-  updateAnimationLoop();
-}
 
-function onWindowResize() {
-  const width = viewportWidth();
-  const height = viewportHeight();
-  camera.aspect = width / height;
-  camera.updateProjectionMatrix();
-  renderer.setPixelRatio(renderPixelRatio());
-  composer.setPixelRatio(renderPixelRatio());
-  renderer.setSize(width, height);
-  composer.setSize(width, height);
-  updateMaterialResolutions();
-}
+  try {
+    renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: "low-power" });
+    if (
+      !renderer.extensions.has("EXT_color_buffer_float") &&
+      !renderer.extensions.has("EXT_color_buffer_half_float")
+    ) {
+      fallback();
+      return;
+    }
+    renderer.debug.onShaderError = () => {
+      throw new Error("Emerald background shader compilation failed");
+    };
+    renderer.autoClear = false;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    const canvas = renderer.domElement;
+    canvas.hidden = true;
+    canvas.style.width = "100%";
+    canvas.style.height = "100%";
+    canvas.addEventListener("webglcontextlost", fallback, { signal });
+    container.appendChild(canvas);
 
-function crystalsRotate(delta) {
-  crystals.forEach((crystal) => {
-    const frameScale = delta * 60;
-    crystal.mesh.rotation.x += crystal.rotationSpeed.x * frameScale;
-    crystal.mesh.rotation.y += crystal.rotationSpeed.y * frameScale;
-    crystal.mesh.rotation.z += crystal.rotationSpeed.z * frameScale;
-  });
-}
+    composer = new EffectComposer(renderer);
+    composer.addPass(new RenderPass(scene, camera));
+    if (tier === 0) {
+      bokehPass = new BokehPass(scene, camera, { focus: 30, aperture: 0.00001, maxblur: 0.01 });
+      composer.addPass(bokehPass);
+    }
+    if (tier < 2) {
+      bloomPass = new UnrealBloomPass(new THREE.Vector2(), 0.8, 0.8, 0.65);
+      composer.addPass(bloomPass);
+    }
+    outputPass = new OutputPass();
+    composer.addPass(outputPass);
 
-function animate() {
-  const delta = clock.getDelta();
-  frameAccumulator += delta;
-  if (frameAccumulator < frameInterval) {
-    return;
+    resize();
+    createSceneTextures();
+    window.addEventListener("resize", resize, { signal });
+    document.addEventListener("visibilitychange", updateLoop, { signal });
+    reducedMotion.addEventListener("change", (event) => {
+      if (event.matches) fallback();
+    }, { signal });
+    if ("IntersectionObserver" in window) {
+      observer = new IntersectionObserver(([entry]) => {
+        if (signal.aborted) return;
+        inViewport = entry.isIntersecting;
+        updateLoop();
+      });
+      observer.observe(container);
+    }
+    new GLTFLoader().load(modelUrl, (gltf) => {
+      try {
+        loadModel(gltf);
+      } catch {
+        fallback();
+      }
+    }, undefined, fallback);
+  } catch {
+    fallback();
   }
-  const elapsed = frameAccumulator;
-  frameAccumulator = 0;
-  crystalsRotate(elapsed);
-  render();
-  // stats.update();
-}
 
-function updateBokeh() {
-  if (frontMostCrystal != null) {
-    const targetDistance = frontMostCrystal.position.distanceTo(
-      camera.position,
-    );
-    bokehPass.uniforms["focus"].value = targetDistance;
+  function createSceneTextures() {
+    function showBgGradient(colorSides, colorMiddle, w, h, intensity) {
+      // Create a canvas element
+      const canvas = document.createElement("canvas");
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext("2d");
+
+      // Parse hex color to RGB
+      function hexToRgb(hex) {
+        const r = parseInt(hex.slice(1, 3), 16);
+        const g = parseInt(hex.slice(3, 5), 16);
+        const b = parseInt(hex.slice(5, 7), 16);
+        return { r, g, b };
+      }
+
+      // Convert RGB to hex
+      function rgbToHex(r, g, b) {
+        return `#${[r, g, b].map((x) => x.toString(16).padStart(2, "0")).join("")}`;
+      }
+
+      // Convert RGB to HSV
+      function rgbToHsv(r, g, b) {
+        (r /= 255), (g /= 255), (b /= 255);
+        const max = Math.max(r, g, b),
+          min = Math.min(r, g, b);
+        let h,
+          s,
+          v = max;
+        const d = max - min;
+        s = max === 0 ? 0 : d / max;
+
+        if (max === min) {
+          h = 0; // achromatic
+        } else {
+          switch (max) {
+            case r:
+              h = (g - b) / d + (g < b ? 6 : 0);
+              break;
+            case g:
+              h = (b - r) / d + 2;
+              break;
+            case b:
+              h = (r - g) / d + 4;
+              break;
+          }
+          h /= 6;
+        }
+        return { h, s, v };
+      }
+
+      // Convert HSV to RGB
+      function hsvToRgb(h, s, v) {
+        let r, g, b;
+        const i = Math.floor(h * 6);
+        const f = h * 6 - i;
+        const p = v * (1 - s);
+        const q = v * (1 - f * s);
+        const t = v * (1 - (1 - f) * s);
+
+        switch (i % 6) {
+          case 0:
+            (r = v), (g = t), (b = p);
+            break;
+          case 1:
+            (r = q), (g = v), (b = p);
+            break;
+          case 2:
+            (r = p), (g = v), (b = t);
+            break;
+          case 3:
+            (r = p), (g = q), (b = v);
+            break;
+          case 4:
+            (r = t), (g = p), (b = v);
+            break;
+          case 5:
+            (r = v), (g = p), (b = q);
+            break;
+        }
+
+        return {
+          r: Math.round(r * 255),
+          g: Math.round(g * 255),
+          b: Math.round(b * 255),
+        };
+      }
+
+      // Lighten color in HSV space (increases Value while preserving Hue and Saturation)
+      function lightenHsv(rgb, factor) {
+        const hsv = rgbToHsv(rgb.r, rgb.g, rgb.b);
+        // Increase value (brightness) while keeping hue and saturation
+        hsv.v = Math.min(1, hsv.v + (1 - hsv.v) * factor);
+        return hsvToRgb(hsv.h, hsv.s, hsv.v);
+      }
+
+      // Convert middle color to RGB
+      const middleRgb = hexToRgb(colorMiddle);
+
+      for (let y = 0; y < h; y++) {
+        // Calculate lightness factor (0 at top, 1 at bottom)
+        const lightnessFactor = (y / h) * intensity;
+
+        // Lighten the middle color in HSV space
+        const lightenedRgb = lightenHsv(middleRgb, lightnessFactor);
+        const currentMiddleColor = rgbToHex(
+          lightenedRgb.r,
+          lightenedRgb.g,
+          lightenedRgb.b,
+        );
+
+        // Create gradient for this scanline
+        const gradient = ctx.createLinearGradient(0, y, w, y);
+        gradient.addColorStop(0, colorSides);
+        gradient.addColorStop(0.5, currentMiddleColor);
+        gradient.addColorStop(1, colorSides);
+
+        // Draw this scanline
+        ctx.fillStyle = gradient;
+        ctx.fillRect(0, y, w, 1);
+      }
+
+      return canvas;
+    }
+
+    const colors = [];
+    for (let i = 0; i < 6; i++) {
+      const color = showBgGradient("#122804", "#404040", 512, 512, 1 / (i + 1));
+      colors.push(color);
+    }
+    const bgColor = showBgGradient("#080215", "#09011b", 512, 512, 0.025);
+    textureCube = new THREE.CubeTexture(colors);
+    textureCube.needsUpdate = true;
+    scene.background = new THREE.CanvasTexture(bgColor);
+    scene.background.needsUpdate = true;
   }
-}
-
-function render() {
-  updateBokeh();
-  composer.render();
 }

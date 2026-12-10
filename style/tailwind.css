@@ -56,14 +56,12 @@
   color: rgba(255, 255, 255, 0.94);
 }
 
-@media (max-width: 768px), (hover: none) and (pointer: coarse) {
-  .emerald-bg {
-    background: #09011b url("/emerald-background-static.webp") center / cover no-repeat;
-  }
+.emerald-bg {
+  background: #09011b url("/emerald-background-static.webp") center / cover no-repeat;
+}
 
-  .emerald-bg canvas {
-    display: none;
-  }
+.emerald-bg canvas[hidden] {
+  display: none;
 }
 
 .social-icon {
